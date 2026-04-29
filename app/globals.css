@@ -19,4 +19,6 @@ html, body, #__next {
 
 gmp-placeautocomplete {
   width: 100%;
+  color: #9ca3af;
+  --gmp-input-placeholder-color: #9ca3af;
 }

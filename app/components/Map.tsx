@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import ElevationChart from "./ElevationChart";
 
 async function waitForGoogleMaps() {
   while (!window.google?.maps?.importLibrary) {
@@ -30,27 +31,70 @@ interface Segment {
   distanceMeters: number;
 }
 
+function generateGPX(
+  segments: Segment[],
+  elevationData: { elevation: number }[]
+): string {
+  const fullPath = segments.flatMap((s) => s.path);
+  if (fullPath.length === 0) return "";
+
+  const trkpts = fullPath
+    .map((point, i) => {
+      let ele = "";
+      if (elevationData.length >= 2) {
+        const ratio = i / (fullPath.length - 1);
+        const ei = Math.round(ratio * (elevationData.length - 1));
+        ele = `\n        <ele>${elevationData[ei].elevation.toFixed(1)}</ele>`;
+      }
+      return `      <trkpt lat="${point.lat.toFixed(6)}" lon="${point.lng.toFixed(6)}">${ele}\n      </trkpt>`;
+    })
+    .join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Feed My Run"
+  xmlns="http://www.topografix.com/GPX/1/1"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd">
+  <metadata>
+    <name>Feed My Run Route</name>
+    <time>${new Date().toISOString()}</time>
+  </metadata>
+  <trk>
+    <name>Running Route</name>
+    <trkseg>
+${trkpts}
+    </trkseg>
+  </trk>
+</gpx>`;
+}
+
 export default function Map() {
   const mapRef = useRef<HTMLDivElement>(null);
+  const locationSearchRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<google.maps.Map | null>(null);
   const routePolylineRef = useRef<google.maps.Polyline | null>(null);
   const pointMarkersRef = useRef<google.maps.Marker[]>([]);
   const stopMarkersRef = useRef<google.maps.Marker[]>([]);
   const segmentLoadingRef = useRef(false);
 
-  // Always-current ref for waypoints — read inside the stable click listener
+  // Always-current refs — read inside the stable click listener
   const waypointsRef = useRef<google.maps.LatLngLiteral[]>([]);
+  const routingModeRef = useRef<"road" | "trail">("road");
 
   const [mapReady, setMapReady] = useState(false);
+  const [mapType, setMapType] = useState("roadmap");
+  const [routingMode, setRoutingMode] = useState<"road" | "trail">("road");
   const [waypoints, setWaypoints] = useState<google.maps.LatLngLiteral[]>([]);
   const [segments, setSegments] = useState<Segment[]>([]);
   const [segmentLoading, setSegmentLoading] = useState(false);
   const [stops, setStops] = useState<Stop[]>([]);
   const [stopsLoading, setStopsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [elevationData, setElevationData] = useState<{ elevation: number }[]>([]);
 
-  // Keep ref in sync every render so the click handler always sees latest waypoints
+  // Keep refs in sync every render so stable listeners always see latest values
   waypointsRef.current = waypoints;
+  routingModeRef.current = routingMode;
 
   // ── Map initialisation ────────────────────────────────────────────────────
   useEffect(() => {
@@ -80,8 +124,86 @@ export default function Map() {
           map.setCenter({ lat: coords.latitude, lng: coords.longitude });
         });
       }
+
+      // Location search box
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const PlaceAutocompleteElement = ((window as any).google.maps.places as any).PlaceAutocompleteElement;
+      if (locationSearchRef.current && !locationSearchRef.current.hasChildNodes()) {
+        const searchAC = new PlaceAutocompleteElement();
+        locationSearchRef.current.appendChild(searchAC);
+        searchAC.addEventListener("gmp-select", async (e: any) => {
+          const place = e.placePrediction.toPlace();
+          await place.fetchFields({ fields: ["location", "viewport"] });
+          if (place.viewport) {
+            map.fitBounds(place.viewport);
+          } else if (place.location) {
+            map.panTo(place.location);
+            map.setZoom(14);
+          }
+        });
+      }
     });
   }, []);
+
+  // ── Shared segment router (Google for road, ORS for trail) ───────────────
+  const routeSegment = useCallback(
+    async (
+      from: { lat: number; lng: number },
+      to: { lat: number; lng: number }
+    ): Promise<Segment | null> => {
+      if (routingModeRef.current === "trail") {
+        const key = process.env.NEXT_PUBLIC_ORS_API_KEY!;
+        try {
+          const res = await fetch(
+            "https://api.openrouteservice.org/v2/directions/foot-hiking/geojson",
+            {
+              method: "POST",
+              headers: {
+                Authorization: key,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                coordinates: [
+                  [from.lng, from.lat],
+                  [to.lng, to.lat],
+                ],
+              }),
+            }
+          );
+          if (!res.ok) return null;
+          const data = await res.json();
+          const coords: [number, number][] = data.features[0].geometry.coordinates;
+          const distanceMeters: number =
+            data.features[0].properties.segments[0].distance;
+          return {
+            path: coords.map(([lng, lat]) => ({ lat, lng })),
+            distanceMeters,
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      // Road mode — Google Directions
+      return new Promise((resolve) => {
+        new google.maps.DirectionsService().route(
+          { origin: from, destination: to, travelMode: google.maps.TravelMode.WALKING },
+          (result: any, status: any) => {
+            if (status === "OK" && result) {
+              const path = result.routes[0].overview_path.map((p: any) => ({
+                lat: p.lat(),
+                lng: p.lng(),
+              }));
+              resolve({ path, distanceMeters: result.routes[0].legs[0].distance?.value ?? 0 });
+            } else {
+              resolve(null);
+            }
+          }
+        );
+      });
+    },
+    [] // routingModeRef is a ref so doesn't need to be in deps
+  );
 
   // ── Map click → route a new segment ──────────────────────────────────────
   useEffect(() => {
@@ -106,28 +228,16 @@ export default function Map() {
         setSegmentLoading(true);
         setError(null);
 
-        new google.maps.DirectionsService().route(
-          {
-            origin: last,
-            destination: newPoint,
-            travelMode: google.maps.TravelMode.WALKING,
-          },
-          (result, status) => {
-            if (status === google.maps.DirectionsStatus.OK && result) {
-              const path = result.routes[0].overview_path.map((p) => ({
-                lat: p.lat(),
-                lng: p.lng(),
-              }));
-              const distanceMeters = result.routes[0].legs[0].distance?.value ?? 0;
-              setSegments((prev) => [...prev, { path, distanceMeters }]);
-              setWaypoints((prev) => [...prev, newPoint]);
-            } else {
-              setError("Couldn't route to that point — try somewhere on a path or road.");
-            }
-            segmentLoadingRef.current = false;
-            setSegmentLoading(false);
+        routeSegment(last, newPoint).then((seg) => {
+          if (seg) {
+            setSegments((prev) => [...prev, seg]);
+            setWaypoints((prev) => [...prev, newPoint]);
+          } else {
+            setError("Couldn't route to that point — try somewhere on a path or road.");
           }
-        );
+          segmentLoadingRef.current = false;
+          setSegmentLoading(false);
+        });
       }
     );
 
@@ -157,6 +267,28 @@ export default function Map() {
     } else {
       routePolylineRef.current.setPath(fullPath);
     }
+  }, [segments, mapReady]);
+
+  // ── Fetch elevation profile whenever route changes ───────────────────────
+  useEffect(() => {
+    if (!mapReady || segments.length === 0) {
+      setElevationData([]);
+      return;
+    }
+
+    const fullPath = segments.flatMap((s) =>
+      s.path.map((p) => new google.maps.LatLng(p.lat, p.lng))
+    );
+
+    new google.maps.ElevationService().getElevationAlongPath(
+      { path: fullPath, samples: 256 },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (results: any, status: any) => {
+        if (status === "OK" && results) {
+          setElevationData(results.map((r: any) => ({ elevation: r.elevation as number })));
+        }
+      }
+    );
   }, [segments, mapReady]);
 
   // ── Redraw waypoint markers ───────────────────────────────────────────────
@@ -211,28 +343,35 @@ export default function Map() {
     setSegmentLoading(true);
     setError(null);
 
-    new google.maps.DirectionsService().route(
-      {
-        origin: current[current.length - 1],
-        destination: current[0],
-        travelMode: google.maps.TravelMode.WALKING,
-      },
-      (result, status) => {
-        if (status === google.maps.DirectionsStatus.OK && result) {
-          const path = result.routes[0].overview_path.map((p) => ({
-            lat: p.lat(),
-            lng: p.lng(),
-          }));
-          const distanceMeters = result.routes[0].legs[0].distance?.value ?? 0;
-          setSegments((prev) => [...prev, { path, distanceMeters }]);
-          setWaypoints((prev) => [...prev, current[0]]);
-        } else {
-          setError("Couldn't close the route — try a different end point.");
-        }
-        segmentLoadingRef.current = false;
-        setSegmentLoading(false);
+    routeSegment(current[current.length - 1], current[0]).then((seg) => {
+      if (seg) {
+        setSegments((prev) => [...prev, seg]);
+        setWaypoints((prev) => [...prev, current[0]]);
+      } else {
+        setError("Couldn't close the route — try a different end point.");
       }
-    );
+      segmentLoadingRef.current = false;
+      setSegmentLoading(false);
+    });
+  }, [routeSegment]);
+
+  const handleDownloadGPX = useCallback(() => {
+    const gpx = generateGPX(segments, elevationData);
+    if (!gpx) return;
+    const blob = new Blob([gpx], { type: "application/gpx+xml" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "feed-my-run-route.gpx";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [segments, elevationData]);
+
+  const handleMapTypeChange = useCallback((type: string) => {
+    setMapType(type);
+    mapInstanceRef.current?.setMapTypeId(type);
   }, []);
 
   const clearStopMarkers = useCallback(() => {
@@ -323,6 +462,20 @@ export default function Map() {
   // ── Derived values ────────────────────────────────────────────────────────
   const totalMeters = segments.reduce((sum, s) => sum + s.distanceMeters, 0);
 
+  const { totalGainFt, totalLossFt } = useMemo(() => {
+    let gain = 0;
+    let loss = 0;
+    for (let i = 1; i < elevationData.length; i++) {
+      const diff = elevationData[i].elevation - elevationData[i - 1].elevation;
+      if (diff > 0) gain += diff;
+      else loss += Math.abs(diff);
+    }
+    return {
+      totalGainFt: Math.round(gain * 3.28084),
+      totalLossFt: Math.round(loss * 3.28084),
+    };
+  }, [elevationData]);
+
   const isClosed =
     waypoints.length >= 3 &&
     waypoints[0].lat === waypoints[waypoints.length - 1].lat &&
@@ -360,26 +513,43 @@ export default function Map() {
         <div className="flex-1 relative">
           <div ref={mapRef} className="w-full h-full" />
 
-          {/* Floating toolbar */}
+          {/* Map type selector — top right */}
+          <div className="absolute top-3 right-3 flex bg-white rounded-lg shadow border border-gray-200 z-10 overflow-hidden">
+            {(["roadmap", "satellite", "hybrid", "terrain"] as const).map((type) => (
+              <button
+                key={type}
+                onClick={() => handleMapTypeChange(type)}
+                className={`px-2.5 py-1.5 text-xs font-medium capitalize transition-colors border-r border-gray-200 last:border-r-0 ${
+                  mapType === type
+                    ? "bg-orange-500 text-white"
+                    : "text-gray-600 hover:bg-gray-50"
+                }`}
+              >
+                {type === "roadmap" ? "Road" : type.charAt(0).toUpperCase() + type.slice(1)}
+              </button>
+            ))}
+          </div>
+
+          {/* Floating toolbar — left side, vertical */}
           {waypoints.length > 0 && (
-            <div className="absolute bottom-5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-white rounded-2xl shadow-xl px-4 py-2.5 z-10 border border-gray-100 whitespace-nowrap">
+            <div className="absolute left-4 top-1/2 -translate-y-1/2 flex flex-col items-stretch gap-3 bg-white rounded-2xl shadow-xl px-2.5 py-6 z-10 border border-gray-100 w-24">
               {segmentLoading ? (
-                <span className="text-xs text-orange-500 font-medium animate-pulse px-1">
+                <span className="text-xs text-orange-500 font-medium animate-pulse text-center py-0.5">
                   Routing…
                 </span>
               ) : totalMeters > 0 ? (
-                <span className="text-sm font-semibold text-gray-700 px-1">
-                  {(totalMeters / 1000).toFixed(2)} km &nbsp;·&nbsp;{" "}
-                  {(totalMeters / 1609.34).toFixed(2)} mi
-                </span>
+                <div className="text-center py-0.5">
+                  <p className="text-xs font-bold text-gray-700">{(totalMeters / 1000).toFixed(2)} km</p>
+                  <p className="text-xs text-gray-400">{(totalMeters / 1609.34).toFixed(2)} mi</p>
+                </div>
               ) : null}
 
-              <div className="w-px h-5 bg-gray-200" />
+              <div className="h-px bg-gray-200 my-1" />
 
               <button
                 onClick={handleUndo}
                 disabled={waypoints.length === 0 || segmentLoading}
-                className="text-sm px-3 py-1.5 rounded-lg hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors text-gray-700 font-medium"
+                className="text-xs py-3 rounded-lg hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors text-gray-700 font-medium"
               >
                 ↩ Undo
               </button>
@@ -387,7 +557,7 @@ export default function Map() {
               <button
                 onClick={handleCloseRoute}
                 disabled={waypoints.length < 3 || isClosed || segmentLoading}
-                className="text-sm px-3 py-1.5 rounded-lg hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors text-gray-700 font-medium"
+                className="text-xs py-3 rounded-lg hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors text-gray-700 font-medium"
               >
                 ⬡ Close
               </button>
@@ -395,19 +565,28 @@ export default function Map() {
               <button
                 onClick={handleClearRoute}
                 disabled={segmentLoading}
-                className="text-sm px-3 py-1.5 rounded-lg hover:bg-red-50 text-red-500 hover:text-red-600 disabled:opacity-40 transition-colors font-medium"
+                className="text-xs py-3 rounded-lg hover:bg-red-50 text-red-500 hover:text-red-600 disabled:opacity-40 transition-colors font-medium"
               >
                 ✕ Clear
               </button>
 
-              <div className="w-px h-5 bg-gray-200" />
+              <div className="h-px bg-gray-200 my-1" />
 
               <button
                 onClick={handleFindStops}
                 disabled={stopsLoading || segments.length === 0 || segmentLoading}
-                className="text-sm px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:bg-orange-300 text-white font-medium transition-colors"
+                className="text-xs py-3 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:bg-orange-300 text-white font-medium transition-colors leading-tight"
               >
-                {stopsLoading ? "Searching…" : "Find Stops"}
+                {stopsLoading ? "Searching…" : "Find\nRefueling"}
+              </button>
+
+              <button
+                onClick={handleDownloadGPX}
+                disabled={segments.length === 0 || segmentLoading}
+                title="Download route as GPX"
+                className="text-xs py-3 rounded-lg bg-gray-700 hover:bg-gray-800 disabled:bg-gray-300 text-white font-medium transition-colors"
+              >
+                ↓ GPX
               </button>
             </div>
           )}
@@ -415,6 +594,35 @@ export default function Map() {
 
         {/* Sidebar */}
         <div className="w-72 bg-gray-50 border-l border-gray-200 flex flex-col overflow-hidden">
+          {/* Location search + routing mode */}
+          <div className="px-3 py-2.5 border-b border-gray-200 bg-white">
+            <div className="flex items-center justify-between mb-1.5">
+              <p className="text-xs font-medium text-gray-400 uppercase tracking-wide">Go to location</p>
+              <div className="flex rounded-md overflow-hidden border border-gray-200">
+                <button
+                  onClick={() => setRoutingMode("road")}
+                  className={`px-2.5 py-1 text-xs font-medium transition-colors ${
+                    routingMode === "road"
+                      ? "bg-orange-500 text-white"
+                      : "text-gray-500 hover:bg-gray-50"
+                  }`}
+                >
+                  Road
+                </button>
+                <button
+                  onClick={() => setRoutingMode("trail")}
+                  className={`px-2.5 py-1 text-xs font-medium transition-colors border-l border-gray-200 ${
+                    routingMode === "trail"
+                      ? "bg-orange-500 text-white"
+                      : "text-gray-500 hover:bg-gray-50"
+                  }`}
+                >
+                  Trail
+                </button>
+              </div>
+            </div>
+            <div ref={locationSearchRef} className="w-full" />
+          </div>
           <div className="px-4 py-3 border-b border-gray-200 bg-white">
             {totalMeters > 0 ? (
               <div>
@@ -431,10 +639,16 @@ export default function Map() {
             )}
             {stops.length > 0 && (
               <p className="text-xs text-gray-500 mt-1">
-                {stops.length} stop{stops.length !== 1 ? "s" : ""} found nearby
+                {stops.length} refueling option{stops.length !== 1 ? "s" : ""} found
               </p>
             )}
           </div>
+
+          <ElevationChart
+            data={elevationData}
+            totalGainFt={totalGainFt}
+            totalLossFt={totalLossFt}
+          />
 
           {error && (
             <div className="mx-3 mt-3 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-600">
@@ -445,12 +659,12 @@ export default function Map() {
           <div className="flex-1 overflow-y-auto">
             {stopsLoading && (
               <div className="flex items-center justify-center h-32 text-gray-400 text-sm">
-                Searching for stops…
+                Searching for refueling options…
               </div>
             )}
             {!stopsLoading && stops.length === 0 && segments.length > 0 && (
               <div className="flex items-center justify-center h-32 text-gray-400 text-sm text-center px-4">
-                Hit "Find Stops" to search along your route
+                Hit "Find Refueling" to search along your route
               </div>
             )}
             {stops.map((stop) => (
