@@ -76,6 +76,7 @@ export default function Map() {
   const pointMarkersRef = useRef<google.maps.Marker[]>([]);
   const stopMarkersRef = useRef<google.maps.Marker[]>([]);
   const segmentLoadingRef = useRef(false);
+  const trailsOverlayRef = useRef<object | null>(null);
 
   // Always-current refs — read inside the stable click listener
   const waypointsRef = useRef<google.maps.LatLngLiteral[]>([]);
@@ -371,7 +372,36 @@ export default function Map() {
 
   const handleMapTypeChange = useCallback((type: string) => {
     setMapType(type);
-    mapInstanceRef.current?.setMapTypeId(type);
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    map.setMapTypeId(type);
+
+    // Remove existing trails overlay
+    if (trailsOverlayRef.current) {
+      const overlays = map.overlayMapTypes;
+      for (let i = 0; i < overlays.getLength(); i++) {
+        if (overlays.getAt(i) === trailsOverlayRef.current) {
+          overlays.removeAt(i);
+          break;
+        }
+      }
+      trailsOverlayRef.current = null;
+    }
+
+    // Add Waymarked Trails overlay on terrain mode
+    if (type === "terrain") {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const g = (window as any).google.maps;
+      const overlay = new g.ImageMapType({
+        getTileUrl: (coord: any, zoom: any) =>
+          `https://tile.waymarkedtrails.org/hiking/${zoom}/${coord.x}/${coord.y}.png`,
+        tileSize: new g.Size(256, 256),
+        opacity: 0.8,
+        name: "Trails",
+      });
+      map.overlayMapTypes.push(overlay);
+      trailsOverlayRef.current = overlay;
+    }
   }, []);
 
   const clearStopMarkers = useCallback(() => {
