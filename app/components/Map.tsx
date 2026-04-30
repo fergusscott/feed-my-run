@@ -138,11 +138,11 @@ export default function Map() {
         searchAC.addEventListener("gmp-select", async (e: any) => {
           const place = e.placePrediction.toPlace();
           await place.fetchFields({ fields: ["location", "viewport"] });
-          if (place.viewport) {
-            map.fitBounds(place.viewport);
-          } else if (place.location) {
+          if (place.location) {
             map.panTo(place.location);
             map.setZoom(14);
+          } else if (place.viewport) {
+            map.fitBounds(place.viewport);
           }
         });
       }
@@ -245,6 +245,7 @@ export default function Map() {
             });
             setWaypoints((prev) => [...prev, newPoint]);
           } else {
+            posthog.capture("routing_error", { routing_mode: routingModeRef.current });
             setError("Couldn't route to that point — try somewhere on a path or road.");
           }
           segmentLoadingRef.current = false;
@@ -342,10 +343,22 @@ export default function Map() {
 
   // ── Route controls ────────────────────────────────────────────────────────
   const handleUndo = useCallback(() => {
+    posthog.capture("route_undo", { segment_count: segments.length });
     setSegments((prev) => prev.slice(0, -1));
     setWaypoints((prev) => (prev.length <= 1 ? [] : prev.slice(0, -1)));
     setError(null);
-  }, []);
+  }, [posthog, segments.length]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleUndo]);
 
   const handleCloseRoute = useCallback(() => {
     const current = waypointsRef.current;
@@ -394,6 +407,10 @@ export default function Map() {
   const handleMapTypeChange = useCallback((type: string) => {
     setMapType(type);
     posthog.capture("map_type_changed", { map_type: type });
+    if (type !== "terrain" && routingModeRef.current === "trail") {
+      setRoutingMode("road");
+      posthog.capture("routing_mode_changed", { mode: "road" });
+    }
     const map = mapInstanceRef.current;
     if (!map) return;
     map.setMapTypeId(type);
@@ -443,6 +460,10 @@ export default function Map() {
   // ── Find stops along built route ──────────────────────────────────────────
   const handleFindStops = useCallback(async () => {
     if (segments.length === 0) return;
+    posthog.capture("find_refueling_started", {
+      segment_count: segments.length,
+      distance_km: +(segments.reduce((s, x) => s + x.distanceMeters, 0) / 1000).toFixed(2),
+    });
     setStopsLoading(true);
     setError(null);
     clearStopMarkers();
@@ -547,38 +568,20 @@ export default function Map() {
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
-    <div className="flex flex-col h-full">
-      {/* Header */}
-      <div className="bg-orange-500 text-white px-6 py-4 flex items-center gap-3 shadow-md">
-        <span className="text-2xl">🏃</span>
-        <div>
-          <h1 className="text-xl font-bold leading-none">Feed My Run</h1>
-          <p className="text-orange-100 text-sm">Find fuel stops along your route</p>
-        </div>
-      </div>
-
-      {/* Hint bar */}
-      {waypoints.length === 0 && (
-        <div className="bg-orange-50 border-b border-orange-100 px-4 py-2 text-sm text-orange-700 text-center">
-          Click anywhere on the map to start building your route
-        </div>
-      )}
-
-      {/* Main content */}
-      <div className="flex flex-1 overflow-hidden">
+    <div className="flex h-full">
         {/* Map */}
-        <div className="flex-1 relative">
+        <div className="flex-1 relative order-last">
           <div ref={mapRef} className="w-full h-full" />
 
-          {/* Map type selector — top right */}
-          <div className="absolute top-3 right-3 flex bg-white rounded-lg shadow border border-gray-200 z-10 overflow-hidden">
+          {/* Map type selector — top left */}
+          <div className="absolute top-3 left-3 flex bg-white rounded-lg shadow border border-gray-200 z-10 overflow-hidden">
             {(["roadmap", "satellite", "hybrid", "terrain"] as const).map((type) => (
               <button
                 key={type}
                 onClick={() => handleMapTypeChange(type)}
                 className={`px-2.5 py-1.5 text-xs font-medium capitalize transition-colors border-r border-gray-200 last:border-r-0 ${
                   mapType === type
-                    ? "bg-orange-500 text-white"
+                    ? "bg-purple-400 text-white"
                     : "text-gray-600 hover:bg-gray-50"
                 }`}
               >
@@ -591,7 +594,7 @@ export default function Map() {
           {waypoints.length > 0 && (
             <div className="absolute left-4 top-1/2 -translate-y-1/2 flex flex-col items-stretch gap-3 bg-white rounded-2xl shadow-xl px-2.5 py-6 z-10 border border-gray-100 w-24">
               {segmentLoading ? (
-                <span className="text-xs text-orange-500 font-medium animate-pulse text-center py-0.5">
+                <span className="text-xs text-purple-400 font-medium animate-pulse text-center py-0.5">
                   Routing…
                 </span>
               ) : totalMeters > 0 ? (
@@ -632,7 +635,7 @@ export default function Map() {
               <button
                 onClick={handleFindStops}
                 disabled={stopsLoading || segments.length === 0 || segmentLoading}
-                className="text-xs py-3 rounded-lg bg-orange-500 hover:bg-orange-600 disabled:bg-orange-300 text-white font-medium transition-colors leading-tight"
+                className="text-xs py-3 rounded-lg bg-purple-400 hover:bg-purple-500 disabled:bg-purple-200 text-white font-medium transition-colors leading-tight"
               >
                 {stopsLoading ? "Searching…" : "Find\nRefueling"}
               </button>
@@ -650,27 +653,43 @@ export default function Map() {
         </div>
 
         {/* Sidebar */}
-        <div className="w-72 bg-gray-50 border-l border-gray-200 flex flex-col overflow-hidden">
+        <div className="w-[22rem] bg-gray-50 border-r border-gray-200 flex flex-col overflow-hidden order-first">
+          {/* Title */}
+          <div className="bg-purple-400 text-white px-5 py-4 flex items-center gap-3">
+            <span className="text-2xl">🏃</span>
+            <div>
+              <h1 className="text-xl font-bold leading-none">Feed My Run</h1>
+              <p className="text-purple-100 text-sm">Find fuel stops along your route</p>
+            </div>
+          </div>
+
+          {/* Hint */}
+          {waypoints.length === 0 && (
+            <div className="bg-purple-50 border-b border-purple-100 px-4 py-2.5 text-sm text-purple-700">
+              Click anywhere on the map to start building your route
+            </div>
+          )}
+
           {/* Location search + routing mode */}
-          <div className="px-3 py-2.5 border-b border-gray-200 bg-white">
-            <div className="flex items-center justify-between mb-1.5">
-              <p className="text-xs font-medium text-gray-400 uppercase tracking-wide">Go to location</p>
+          <div className="px-4 py-3 border-b border-gray-200 bg-white">
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-sm font-medium text-gray-400 uppercase tracking-wide">Go to location</p>
               <div className="flex rounded-md overflow-hidden border border-gray-200">
                 <button
                   onClick={() => { setRoutingMode("road"); posthog.capture("routing_mode_changed", { mode: "road" }); }}
-                  className={`px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`px-3 py-1.5 text-sm font-medium transition-colors ${
                     routingMode === "road"
-                      ? "bg-orange-500 text-white"
+                      ? "bg-purple-400 text-white"
                       : "text-gray-500 hover:bg-gray-50"
                   }`}
                 >
                   Road
                 </button>
                 <button
-                  onClick={() => { setRoutingMode("trail"); posthog.capture("routing_mode_changed", { mode: "trail" }); }}
-                  className={`px-2.5 py-1 text-xs font-medium transition-colors border-l border-gray-200 ${
+                  onClick={() => { setRoutingMode("trail"); posthog.capture("routing_mode_changed", { mode: "trail" }); handleMapTypeChange("terrain"); }}
+                  className={`px-3 py-1.5 text-sm font-medium transition-colors border-l border-gray-200 ${
                     routingMode === "trail"
-                      ? "bg-orange-500 text-white"
+                      ? "bg-purple-400 text-white"
                       : "text-gray-500 hover:bg-gray-50"
                   }`}
                 >
@@ -680,27 +699,27 @@ export default function Map() {
             </div>
             <div ref={locationSearchRef} className="w-full" />
             {mapType !== "terrain" && (
-              <p className="text-xs text-gray-400 mt-1.5">
-                Use <button onClick={() => handleMapTypeChange("terrain")} className="text-orange-500 hover:underline font-medium">Terrain</button> to show trail maps
+              <p className="text-sm text-gray-400 mt-2">
+                Use <button onClick={() => handleMapTypeChange("terrain")} className="text-purple-400 hover:underline font-medium">Terrain</button> to show trail maps
               </p>
             )}
           </div>
-          <div className="px-4 py-3 border-b border-gray-200 bg-white">
+          <div className="px-5 py-4 border-b border-gray-200 bg-white">
             {totalMeters > 0 ? (
               <div>
-                <p className="text-sm font-semibold text-gray-700">Route distance</p>
-                <p className="text-lg font-bold text-orange-500">
+                <p className="text-base font-semibold text-gray-700">Route distance</p>
+                <p className="text-xl font-bold text-purple-400">
                   {(totalMeters / 1000).toFixed(2)} km
                 </p>
-                <p className="text-sm text-gray-400">
+                <p className="text-base text-gray-400">
                   {(totalMeters / 1609.34).toFixed(2)} mi
                 </p>
               </div>
             ) : (
-              <p className="text-sm text-gray-400">Click the map to build your route</p>
+              <p className="text-base text-gray-400">Click the map to build your route</p>
             )}
             {stops.length > 0 && (
-              <p className="text-xs text-gray-500 mt-1">
+              <p className="text-sm text-gray-500 mt-1">
                 {stops.length} refueling option{stops.length !== 1 ? "s" : ""} found
               </p>
             )}
@@ -713,30 +732,30 @@ export default function Map() {
           />
 
           {error && (
-            <div className="mx-3 mt-3 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-600">
+            <div className="mx-4 mt-3 p-3.5 bg-red-50 border border-red-200 rounded-lg text-base text-red-600">
               {error}
             </div>
           )}
 
           <div className="flex-1 overflow-y-auto">
             {stopsLoading && (
-              <div className="flex items-center justify-center h-32 text-gray-400 text-sm">
+              <div className="flex items-center h-32 px-4 text-gray-400 text-base">
                 Searching for refueling options…
               </div>
             )}
             {!stopsLoading && stops.length === 0 && segments.length > 0 && (
-              <div className="flex items-center justify-center h-32 text-gray-400 text-sm text-center px-4">
+              <div className="flex items-center h-32 px-4 text-gray-400 text-base">
                 Hit "Find Refueling" to search along your route
               </div>
             )}
             {stops.map((stop) => (
               <div
                 key={stop.id}
-                className="px-4 py-3 border-b border-gray-100 hover:bg-white transition-colors"
+                className="px-5 py-4 border-b border-gray-100 hover:bg-white transition-colors"
               >
-                <p className="text-sm font-medium text-gray-800 leading-snug">{stop.name}</p>
-                <p className="text-xs text-gray-500 mt-0.5">{stop.address}</p>
-                <span className="inline-block mt-1 text-xs bg-orange-100 text-orange-600 px-2 py-0.5 rounded-full">
+                <p className="text-base font-medium text-gray-800 leading-snug">{stop.name}</p>
+                <p className="text-sm text-gray-500 mt-0.5">{stop.address}</p>
+                <span className="inline-block mt-1.5 text-sm bg-purple-100 text-purple-500 px-2.5 py-0.5 rounded-full">
                   {primaryType(stop.types)}
                 </span>
               </div>
@@ -744,6 +763,5 @@ export default function Map() {
           </div>
         </div>
       </div>
-    </div>
   );
 }

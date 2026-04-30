@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@googlemaps/js-api-loader": "^2.0.2",
+    "daisyui": "^5.5.19",
     "next": "16.2.4",
     "posthog-js": "^1.372.5",
     "react": "19.2.4",
