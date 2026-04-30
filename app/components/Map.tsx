@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import ElevationChart from "./ElevationChart";
+import { usePostHog } from "posthog-js/react";
 
 async function waitForGoogleMaps() {
   while (!window.google?.maps?.importLibrary) {
@@ -92,6 +93,8 @@ export default function Map() {
   const [stopsLoading, setStopsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [elevationData, setElevationData] = useState<{ elevation: number }[]>([]);
+
+  const posthog = usePostHog();
 
   // Keep refs in sync every render so stable listeners always see latest values
   waypointsRef.current = waypoints;
@@ -231,7 +234,15 @@ export default function Map() {
 
         routeSegment(last, newPoint).then((seg) => {
           if (seg) {
-            setSegments((prev) => [...prev, seg]);
+            setSegments((prev) => {
+              const next = [...prev, seg];
+              posthog.capture("segment_added", {
+                segment_count: next.length,
+                routing_mode: routingModeRef.current,
+                distance_km: +(next.reduce((s, x) => s + x.distanceMeters, 0) / 1000).toFixed(2),
+              });
+              return next;
+            });
             setWaypoints((prev) => [...prev, newPoint]);
           } else {
             setError("Couldn't route to that point — try somewhere on a path or road.");
@@ -346,7 +357,14 @@ export default function Map() {
 
     routeSegment(current[current.length - 1], current[0]).then((seg) => {
       if (seg) {
-        setSegments((prev) => [...prev, seg]);
+        setSegments((prev) => {
+          const next = [...prev, seg];
+          posthog.capture("route_closed", {
+            segment_count: next.length,
+            distance_km: +(next.reduce((s, x) => s + x.distanceMeters, 0) / 1000).toFixed(2),
+          });
+          return next;
+        });
         setWaypoints((prev) => [...prev, current[0]]);
       } else {
         setError("Couldn't close the route — try a different end point.");
@@ -354,11 +372,14 @@ export default function Map() {
       segmentLoadingRef.current = false;
       setSegmentLoading(false);
     });
-  }, [routeSegment]);
+  }, [routeSegment, posthog]);
 
   const handleDownloadGPX = useCallback(() => {
     const gpx = generateGPX(segments, elevationData);
     if (!gpx) return;
+    posthog.capture("gpx_downloaded", {
+      distance_km: +(segments.reduce((s, x) => s + x.distanceMeters, 0) / 1000).toFixed(2),
+    });
     const blob = new Blob([gpx], { type: "application/gpx+xml" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -372,6 +393,7 @@ export default function Map() {
 
   const handleMapTypeChange = useCallback((type: string) => {
     setMapType(type);
+    posthog.capture("map_type_changed", { map_type: type });
     const map = mapInstanceRef.current;
     if (!map) return;
     map.setMapTypeId(type);
@@ -410,12 +432,13 @@ export default function Map() {
   }, []);
 
   const handleClearRoute = useCallback(() => {
+    posthog.capture("route_cleared");
     setWaypoints([]);
     setSegments([]);
     setStops([]);
     setError(null);
     clearStopMarkers();
-  }, [clearStopMarkers]);
+  }, [clearStopMarkers, posthog]);
 
   // ── Find stops along built route ──────────────────────────────────────────
   const handleFindStops = useCallback(async () => {
@@ -487,7 +510,11 @@ export default function Map() {
 
     setStops(foundStops);
     setStopsLoading(false);
-  }, [segments, clearStopMarkers]);
+    posthog.capture("find_refueling_completed", {
+      results_count: foundStops.length,
+      distance_km: +(segments.reduce((s, x) => s + x.distanceMeters, 0) / 1000).toFixed(2),
+    });
+  }, [segments, clearStopMarkers, posthog]);
 
   // ── Derived values ────────────────────────────────────────────────────────
   const totalMeters = segments.reduce((sum, s) => sum + s.distanceMeters, 0);
@@ -630,7 +657,7 @@ export default function Map() {
               <p className="text-xs font-medium text-gray-400 uppercase tracking-wide">Go to location</p>
               <div className="flex rounded-md overflow-hidden border border-gray-200">
                 <button
-                  onClick={() => setRoutingMode("road")}
+                  onClick={() => { setRoutingMode("road"); posthog.capture("routing_mode_changed", { mode: "road" }); }}
                   className={`px-2.5 py-1 text-xs font-medium transition-colors ${
                     routingMode === "road"
                       ? "bg-orange-500 text-white"
@@ -640,7 +667,7 @@ export default function Map() {
                   Road
                 </button>
                 <button
-                  onClick={() => setRoutingMode("trail")}
+                  onClick={() => { setRoutingMode("trail"); posthog.capture("routing_mode_changed", { mode: "trail" }); }}
                   className={`px-2.5 py-1 text-xs font-medium transition-colors border-l border-gray-200 ${
                     routingMode === "trail"
                       ? "bg-orange-500 text-white"
