@@ -652,6 +652,11 @@ export default function Map() {
               </div>
             </div>
             <div ref={locationSearchRef} className="w-full" />
+            {mapType !== "terrain" && (
+              <p className="text-xs text-gray-400 mt-1.5">
+                Use <button onClick={() => handleMapTypeChange("terrain")} className="text-orange-500 hover:underline font-medium">Terrain</button> to show trail maps
+              </p>
+            )}
           </div>
           <div className="px-4 py-3 border-b border-gray-200 bg-white">
             {totalMeters > 0 ? (
